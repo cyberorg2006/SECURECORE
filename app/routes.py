@@ -31,10 +31,26 @@ from flask_login import (
 import pyotp
 import qrcode
 from qrcode.image.svg import SvgPathImage
-from sqlalchemy import Integer, case, cast, delete, func, or_, select, update
+from sqlalchemy import (
+    Integer,
+    case,
+    cast,
+    delete,
+    extract,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.extensions import AUTH_SESSION_TOKEN_KEY, db, limiter
+from app.mfa_crypto import (
+    MFAEncryptionError,
+    decrypt_mfa_secret,
+    encrypt_mfa_secret,
+    fingerprint_mfa_secret,
+)
 from app.models import (
     LoginAttempt,
     SecurityEvent,
@@ -42,6 +58,7 @@ from app.models import (
     User,
     UserLoginSession,
 )
+from app.security import password_policy_error
 
 main = Blueprint("main", __name__)
 
@@ -161,6 +178,48 @@ def _monitoring_timestamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
+def _epoch_bucket(column, interval_seconds: int, dialect_name: str):
+    if dialect_name == "sqlite":
+        return cast(func.strftime("%s", column), Integer) / interval_seconds
+    if dialect_name == "postgresql":
+        return func.floor(extract("epoch", column) / interval_seconds)
+    raise RuntimeError(f"Unsupported database dialect: {dialect_name}")
+
+
+def _day_bucket(column, dialect_name: str):
+    if dialect_name == "sqlite":
+        return func.date(column)
+    if dialect_name == "postgresql":
+        return func.date(func.timezone("UTC", column))
+    raise RuntimeError(f"Unsupported database dialect: {dialect_name}")
+
+
+def _hour_bucket(column, dialect_name: str):
+    if dialect_name == "sqlite":
+        return func.strftime("%Y-%m-%d %H", column)
+    if dialect_name == "postgresql":
+        return func.date_trunc("hour", func.timezone("UTC", column))
+    raise RuntimeError(f"Unsupported database dialect: {dialect_name}")
+
+
+def _date_bucket_key(value: date | datetime | str) -> str:
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc)
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return date.fromisoformat(value[:10]).isoformat()
+
+
+def _hour_bucket_key(value: datetime | str) -> str:
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc)
+        return value.strftime("%Y-%m-%d %H")
+    return datetime.fromisoformat(value[:13]).strftime("%Y-%m-%d %H")
+
+
 def _security_monitoring_date_range() -> tuple[date, date, datetime, datetime]:
     start_text = request.args.get("start_date", "")
     end_text = request.args.get("end_date", "")
@@ -201,6 +260,7 @@ def _security_monitoring_payload(
     event_type_filter: str,
     severity_filter: str,
 ) -> dict[str, object]:
+    dialect_name = db.session.get_bind().dialect.name
     attempt_range = (
         LoginAttempt.attempted_at >= start_at,
         LoginAttempt.attempted_at < end_at,
@@ -261,18 +321,18 @@ def _security_monitoring_payload(
         }
         current_day += timedelta(days=1)
 
-    attempt_day = func.date(LoginAttempt.attempted_at)
+    attempt_day = _day_bucket(LoginAttempt.attempted_at, dialect_name)
     for day, succeeded, count in db.session.execute(
         select(attempt_day, LoginAttempt.success, func.count())
         .where(*attempt_range)
         .group_by(attempt_day, LoginAttempt.success)
     ):
-        day_counts = timeline_counts.get(day)
+        day_counts = timeline_counts.get(_date_bucket_key(day))
         if day_counts is not None:
             key = "successful_logins" if succeeded else "failed_logins"
             day_counts[key] += count
 
-    event_day = func.date(SecurityEvent.created_at)
+    event_day = _day_bucket(SecurityEvent.created_at, dialect_name)
     for day, event_name, count in db.session.execute(
         select(event_day, SecurityEvent.event_type, func.count())
         .where(
@@ -283,7 +343,7 @@ def _security_monitoring_payload(
         )
         .group_by(event_day, SecurityEvent.event_type)
     ):
-        day_counts = timeline_counts.get(day)
+        day_counts = timeline_counts.get(_date_bucket_key(day))
         if day_counts is not None:
             if event_name == "account.locked":
                 day_counts["lockouts"] += count
@@ -362,8 +422,10 @@ def _security_monitoring_payload(
             }
         )
 
-    five_minute_bucket = (
-        cast(func.strftime("%s", LoginAttempt.attempted_at), Integer) / 300
+    five_minute_bucket = _epoch_bucket(
+        LoginAttempt.attempted_at,
+        300,
+        dialect_name,
     )
     failure_sum = func.sum(
         case((LoginAttempt.success.is_(False), 1), else_=0)
@@ -432,7 +494,11 @@ def _security_monitoring_payload(
             total,
         )
 
-    mfa_bucket = cast(func.strftime("%s", SecurityEvent.created_at), Integer) / 300
+    mfa_bucket = _epoch_bucket(
+        SecurityEvent.created_at,
+        300,
+        dialect_name,
+    )
     mfa_failure_bursts = db.session.execute(
         select(
             User.username,
@@ -800,7 +866,23 @@ def _verified_totp_counter(
 def _mfa_setup_response(user: User, status: int = 200):
     qr_data_uri = None
     if user.mfa_secret:
-        provisioning_uri = pyotp.TOTP(user.mfa_secret).provisioning_uri(
+        try:
+            secret = decrypt_mfa_secret(
+                user.mfa_secret,
+                current_app.config.get("MFA_ENCRYPTION_KEY"),
+            )
+        except MFAEncryptionError as error:
+            current_app.logger.error(
+                "MFA setup secret is unavailable (%s).",
+                type(error).__name__,
+            )
+            flash(
+                "MFA setup is temporarily unavailable. Please contact an administrator.",
+                "error",
+            )
+            return render_template("dashboard.html"), 503
+
+        provisioning_uri = pyotp.TOTP(secret).provisioning_uri(
             name=user.email,
             issuer_name="SECURECORE",
         )
@@ -1026,7 +1108,8 @@ def _attack_dashboard_data(scenario_filter: str) -> dict[str, object]:
         }
         for hour in hours
     }
-    bucket = func.strftime("%Y-%m-%d %H", SimulationEvent.created_at)
+    dialect_name = db.session.get_bind().dialect.name
+    bucket = _hour_bucket(SimulationEvent.created_at, dialect_name)
     timeline_query = (
         select(bucket, SimulationEvent.outcome, func.count())
         .where(
@@ -1042,7 +1125,7 @@ def _attack_dashboard_data(scenario_filter: str) -> dict[str, object]:
         )
 
     for bucket_key, outcome, count_in_bucket in db.session.execute(timeline_query):
-        bucket_counts = timeline_counts.get(bucket_key)
+        bucket_counts = timeline_counts.get(_hour_bucket_key(bucket_key))
         if bucket_counts is None:
             continue
         bucket_counts["attempts"] += count_in_bucket
@@ -1106,9 +1189,40 @@ def attack_vs_defence_data():
 def admin_login():
     if current_user.is_authenticated:
         if _is_admin_user(current_user):
-            return redirect(url_for("main.experience"))
+            return redirect(url_for("main.admin_terminal"))
         return redirect(url_for("main.dashboard"))
     return render_template("admin_terminal.html", terminal_state="login")
+
+
+def _admin_user_management_data() -> tuple[list[User], int, int]:
+    now = _utc_now()
+    users = db.session.scalars(
+        select(User).order_by(User.created_at.desc())
+    ).all()
+
+    locked_users = 0
+    for user in users:
+        user.is_locked = _lockout_is_active(user, now)
+        if user.is_locked:
+            locked_users += 1
+
+    return users, len(users), locked_users
+
+
+@main.route("/admin/terminal")
+@login_required
+def admin_terminal():
+    if not _is_admin_user(current_user):
+        abort(404)
+
+    users, total_users, locked_users = _admin_user_management_data()
+    return render_template(
+        "admin_terminal.html",
+        terminal_state="management",
+        users=users,
+        total_users=total_users,
+        locked_users=locked_users,
+    )
 
 
 @main.route("/admin")
@@ -1116,7 +1230,39 @@ def admin_login():
 def admin_dashboard():
     if not _is_admin_user(current_user):
         abort(404)
-    return render_template("admin_dashboard.html")
+
+    users, total_users, locked_users = _admin_user_management_data()
+
+    return render_template(
+        "admin_dashboard.html",
+        users=users,
+        total_users=total_users,
+        locked_users=locked_users,
+    )
+
+
+@main.route("/admin/users/<int:user_id>/unlock", methods=["POST"])
+@login_required
+def admin_unlock_user(user_id):
+    if not _is_admin_user(current_user):
+        abort(404)
+
+    user = db.session.get(User, user_id)
+    if user is None:
+        abort(404)
+
+    user.failed_login_attempts = 0
+    user.locked_until = None
+
+    try:
+        db.session.commit()
+        flash(f"Account unlocked successfully for {user.email}.", "success")
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Failed to unlock user account")
+        flash("Could not unlock the account. Please try again.", "danger")
+
+    return redirect(url_for("main.admin_dashboard"))
 
 
 @main.route("/security-monitoring")
@@ -1181,6 +1327,7 @@ def security_monitoring_data():
 
 
 @main.route("/register", methods=["GET", "POST"])
+@limiter.limit("5 per hour", methods=["POST"])
 def register():
     if current_user.is_authenticated:
         return redirect(url_for("main.home"))
@@ -1219,8 +1366,9 @@ def register():
                 "register.html", username=username, email=email_input
             ), 400
 
-        if len(password) < 12 or len(password) > 128:
-            flash("Password must be between 12 and 128 characters.", "error")
+        password_error = password_policy_error(password)
+        if password_error:
+            flash(password_error, "error")
             return render_template(
                 "register.html", username=username, email=email_input
             ), 400
@@ -1273,6 +1421,7 @@ def register():
             if (
                 "UNIQUE constraint failed: users.username" in error_message
                 or "UNIQUE constraint failed: users.email" in error_message
+                or getattr(error.orig, "sqlstate", None) == "23505"
             ):
                 flash(
                     "That username or email address is already registered.",
@@ -1515,9 +1664,7 @@ def login():
             _establish_authenticated_session(user, session_token)
             flash("You are signed in.", "success")
             if admin_terminal:
-                return render_template(
-                    "admin_terminal.html", terminal_state="success"
-                )
+                return redirect(url_for("main.admin_terminal"))
             return redirect(url_for("main.dashboard"))
 
         return _login_failure_response(email, admin_terminal)
@@ -1538,7 +1685,30 @@ def mfa_setup():
             flash("Start MFA setup before entering a verification code.", "error")
             return _mfa_setup_response(user, 400)
 
-        user.mfa_secret = pyotp.random_base32()
+        secret = pyotp.random_base32()
+        try:
+            encrypted_secret = encrypt_mfa_secret(
+                secret,
+                current_app.config.get("MFA_ENCRYPTION_KEY"),
+            )
+            secret_fingerprint = fingerprint_mfa_secret(
+                secret,
+                current_app.config.get("MFA_ENCRYPTION_KEY"),
+            )
+        except MFAEncryptionError as error:
+            current_app.logger.error(
+                "MFA setup encryption is unavailable (%s).",
+                type(error).__name__,
+            )
+            flash(
+                "MFA setup is temporarily unavailable. Please contact an administrator.",
+                "error",
+            )
+            return render_template("dashboard.html"), 503
+
+        user.mfa_secret = encrypted_secret
+        user.mfa_secret_fingerprint = secret_fingerprint
+
         try:
             db.session.commit()
         except SQLAlchemyError:
@@ -1548,9 +1718,25 @@ def mfa_setup():
             return render_template("dashboard.html"), 503
         return redirect(url_for("main.mfa_setup"))
 
-    secret = user.mfa_secret
-    if secret is None:
+    stored_secret = user.mfa_secret
+    if stored_secret is None:
         return _mfa_setup_response(user)
+
+    try:
+        secret = decrypt_mfa_secret(
+            stored_secret,
+            current_app.config.get("MFA_ENCRYPTION_KEY"),
+        )
+    except MFAEncryptionError as error:
+        current_app.logger.error(
+            "MFA setup verification is unavailable (%s).",
+            type(error).__name__,
+        )
+        flash(
+            "MFA setup is temporarily unavailable. Please contact an administrator.",
+            "error",
+        )
+        return render_template("dashboard.html"), 503
 
     if request.method == "POST":
         token = request.form.get("otp", "").strip()
@@ -1565,7 +1751,7 @@ def mfa_setup():
                 .where(
                     User.id == user.id,
                     User.mfa_enabled.is_(False),
-                    User.mfa_secret == secret,
+                    User.mfa_secret == stored_secret,
                     or_(
                         User.mfa_last_counter.is_(None),
                         User.mfa_last_counter < counter,
@@ -1609,11 +1795,28 @@ def mfa_verify():
         flash("Your verification session expired. Sign in again.", "error")
         return redirect(url_for("main.login"))
 
-    secret = user.mfa_secret
-    if secret is None:
+    stored_secret = user.mfa_secret
+    if stored_secret is None:
         _clear_mfa_challenge()
         flash("Your verification session expired. Sign in again.", "error")
         return redirect(url_for("main.login"))
+
+    try:
+        secret = decrypt_mfa_secret(
+            stored_secret,
+            current_app.config.get("MFA_ENCRYPTION_KEY"),
+        )
+    except MFAEncryptionError as error:
+        current_app.logger.error(
+            "MFA verification is unavailable (%s).",
+            type(error).__name__,
+        )
+        _clear_mfa_challenge()
+        flash(
+            "MFA verification is temporarily unavailable. Please contact an administrator.",
+            "error",
+        )
+        return _mfa_verify_response(503)
 
     if request.method == "POST":
         now = _utc_now()
@@ -1653,7 +1856,7 @@ def mfa_verify():
                 .where(
                     User.id == user.id,
                     User.mfa_enabled.is_(True),
-                    User.mfa_secret == secret,
+                    User.mfa_secret == stored_secret,
                     or_(User.locked_until.is_(None), User.locked_until <= now),
                     or_(
                         User.mfa_last_counter.is_(None),
@@ -1687,9 +1890,7 @@ def mfa_verify():
         _establish_authenticated_session(user, session_token)
         flash("You are signed in.", "success")
         if admin_terminal and _is_admin_user(user):
-            return render_template(
-                "admin_terminal.html", terminal_state="success"
-            )
+            return redirect(url_for("main.admin_terminal"))
         return redirect(url_for("main.dashboard"))
 
     return _mfa_verify_response()

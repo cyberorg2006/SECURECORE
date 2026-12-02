@@ -7,11 +7,466 @@
     <title>Admin terminal | SECURECORE</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/admin_terminal.css') }}">
+    {% if terminal_state == "management" %}
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="{{ url_for('static', filename='css/experience.css') }}">
+        <script type="importmap">
+        {
+          "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+          }
+        }
+        </script>
+        <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js"></script>
+        <script src="https://unpkg.com/@studio-freight/lenis@1.0.42/bundled/lenis.min.js"></script>
+        <style>
+            .admin-management-page {
+                overflow-x: hidden;
+            }
+
+            .admin-management-logout {
+                margin: 0;
+            }
+
+            .admin-management-logout button {
+                min-height: 36px;
+                padding: 0 12px;
+                border: 1px solid rgba(184, 255, 101, .42);
+                border-radius: 6px;
+                background: rgba(8, 11, 16, .6);
+                color: #d6dde1;
+                cursor: pointer;
+                font: inherit;
+                font-size: 10px;
+            }
+
+            .admin-management-logout button:hover,
+            .admin-management-logout button:focus-visible {
+                border-color: #b8ff65;
+                color: #b8ff65;
+            }
+
+            .admin-account-management {
+                position: relative;
+                z-index: 2;
+                padding: 94px 24px 72px;
+                background: #070b0d;
+                color: #e8eef6;
+                scroll-margin-top: 82px;
+            }
+
+            .admin-account-management::before {
+                position: absolute;
+                z-index: -1;
+                inset: 0;
+                background:
+                    radial-gradient(ellipse at 18% 0, rgba(28, 73, 91, .2), transparent 40%),
+                    radial-gradient(ellipse at 100% 58%, rgba(80, 31, 47, .12), transparent 38%),
+                    #080d14;
+                content: "";
+                pointer-events: none;
+            }
+
+            .admin-account-inner {
+                width: min(1220px, 100%);
+                margin: 0 auto;
+            }
+
+            .admin-account-header {
+                display: flex;
+                justify-content: space-between;
+                align-items: flex-end;
+                gap: 24px;
+                margin-bottom: 28px;
+            }
+
+            .admin-account-kicker {
+                color: #62d9e8;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: .16em;
+                text-transform: uppercase;
+            }
+
+            .admin-account-header h2 {
+                margin: 10px 0 8px;
+                color: #f5f8fc;
+                font: 650 clamp(30px, 4vw, 44px)/1.08 "Space Grotesk", sans-serif;
+                letter-spacing: -.045em;
+            }
+
+            .admin-account-header p {
+                margin: 0;
+                color: #aab8c8;
+                font: 14px/1.6 "DM Sans", sans-serif;
+            }
+
+            .admin-account-back {
+                color: #dce5ef;
+                font: 600 13px "DM Sans", sans-serif;
+                text-decoration: none;
+            }
+
+            .admin-account-back:hover,
+            .admin-account-back:focus-visible {
+                color: #b8ff65;
+            }
+
+            .admin-account-flashes {
+                display: grid;
+                gap: 10px;
+                margin-bottom: 20px;
+                font: 13px "DM Sans", sans-serif;
+            }
+
+            .admin-account-flashes p {
+                margin: 0;
+                padding: 12px 15px;
+                border: 1px solid rgba(184, 255, 101, .28);
+                border-radius: 7px;
+                background: rgba(184, 255, 101, .06);
+                color: #d8f8b8;
+            }
+
+            .admin-account-metrics {
+                display: grid;
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+                gap: 14px;
+                margin-bottom: 22px;
+                font-family: "DM Sans", sans-serif;
+            }
+
+            .admin-account-metric {
+                padding: 20px;
+                border: 1px solid rgba(148, 163, 184, .16);
+                border-radius: 10px;
+                background: rgba(15, 23, 35, .9);
+            }
+
+            .admin-account-metric span {
+                color: #9aa8b8;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: .1em;
+                text-transform: uppercase;
+            }
+
+            .admin-account-metric strong {
+                display: block;
+                margin-top: 11px;
+                color: #f4f8fc;
+                font-size: 32px;
+                font-variant-numeric: tabular-nums;
+            }
+
+            .admin-account-panel {
+                overflow: hidden;
+                border: 1px solid rgba(148, 163, 184, .16);
+                border-radius: 11px;
+                background: rgba(15, 23, 35, .94);
+                font-family: "DM Sans", sans-serif;
+            }
+
+            .admin-account-panel h3 {
+                margin: 0;
+                padding: 18px 20px;
+                border-bottom: 1px solid rgba(148, 163, 184, .14);
+                color: #f1f5f9;
+                font-size: 16px;
+            }
+
+            .admin-account-table-wrap {
+                overflow-x: auto;
+            }
+
+            .admin-account-table {
+                width: 100%;
+                min-width: 860px;
+                border-collapse: collapse;
+                text-align: left;
+            }
+
+            .admin-account-table th,
+            .admin-account-table td {
+                padding: 14px 16px;
+                border-bottom: 1px solid rgba(148, 163, 184, .1);
+                font-size: 12px;
+                vertical-align: middle;
+            }
+
+            .admin-account-table th {
+                background: rgba(4, 9, 15, .55);
+                color: #91a0b2;
+                font-size: 10px;
+                letter-spacing: .1em;
+                text-transform: uppercase;
+                white-space: nowrap;
+            }
+
+            .admin-account-table tbody tr:last-child td {
+                border-bottom: 0;
+            }
+
+            .admin-account-status {
+                display: inline-flex;
+                padding: 6px 9px;
+                border-radius: 999px;
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: .06em;
+                white-space: nowrap;
+            }
+
+            .admin-account-status-active {
+                background: rgba(74, 222, 160, .1);
+                color: #78e7b5;
+            }
+
+            .admin-account-status-locked {
+                background: rgba(251, 113, 133, .1);
+                color: #ff98a8;
+            }
+
+            .admin-account-status-disabled {
+                background: rgba(164, 174, 190, .1);
+                color: #b7c0cc;
+            }
+
+            .admin-account-unlock {
+                padding: 8px 11px;
+                border: 1px solid rgba(251, 113, 133, .4);
+                border-radius: 6px;
+                background: rgba(251, 113, 133, .1);
+                color: #ffabb7;
+                cursor: pointer;
+                font: 600 11px "DM Sans", sans-serif;
+            }
+
+            .admin-account-unlock:hover,
+            .admin-account-unlock:focus-visible {
+                background: rgba(251, 113, 133, .2);
+                color: #fff;
+            }
+
+            .admin-account-empty {
+                padding: 32px !important;
+                color: #9aa8b8;
+                text-align: center;
+            }
+
+            @media (max-width: 700px) {
+                .admin-account-management {
+                    padding: 78px 16px 48px;
+                }
+
+                .admin-account-header {
+                    align-items: flex-start;
+                    flex-direction: column;
+                    gap: 14px;
+                }
+
+                .admin-account-metrics {
+                    grid-template-columns: 1fr;
+                    gap: 10px;
+                }
+            }
+        </style>
+    {% endif %}
 </head>
-<body class="terminal-page"
+<body class="terminal-page{% if terminal_state == 'management' %} admin-management-page{% endif %}"
       data-terminal-state="{{ terminal_state }}"
       data-home-url="{{ url_for('main.home') }}"
       data-success-url="{{ url_for('main.experience') }}">
+    {% if terminal_state == "management" %}
+        <a class="skip-link" href="#account-management">Skip to account management</a>
+        <div class="loading-screen" id="loading" role="status" aria-live="polite" aria-atomic="true">
+            <div class="loader-ring"></div>
+            <h2>SECURECORE / SECURITY ENVIRONMENT</h2>
+            <p id="loading-text">Loading 3D security room...</p>
+        </div>
+
+        <canvas id="cyber-scene" aria-hidden="true"></canvas>
+
+        <header class="topbar">
+            <a href="{{ url_for('main.home') }}" class="logo" aria-label="SECURECORE homepage">
+                <span class="logo-mark" aria-hidden="true">S</span>
+                <span>SECURE<span class="logo-accent">CORE</span></span>
+            </a>
+            <div class="topbar-right">
+                <span class="top-status"><span class="status-dot"></span> ADMIN TERMINAL</span>
+                <a class="admin-panel-link" href="#account-management" aria-label="Go to account management">
+                    <span class="admin-panel-prompt" aria-hidden="true">&gt;_</span>
+                    <span class="admin-panel-label">Account Management</span>
+                </a>
+                <form class="admin-management-logout" method="post" action="{{ url_for('main.logout') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit">Sign out</button>
+                </form>
+            </div>
+        </header>
+
+        <main class="journey" id="journey">
+            <section class="scene-section hero-section">
+                <div class="scene-content">
+                    <span class="eyebrow"><span class="scene-marker">01</span> SECURITY ENVIRONMENT</span>
+                    <h1>Inside the<br><span>Security Room.</span></h1>
+                    <p>
+                        Every digital defense begins with a secure
+                        environment. Scroll to explore.
+                    </p>
+                    <div class="scroll-hint">SCROLL TO EXPLORE ↓</div>
+                </div>
+            </section>
+
+            <section class="scene-section computer-section">
+                <div class="scene-content right-content">
+                    <span class="eyebrow"><span class="scene-marker">02</span> AUTHENTICATION</span>
+                    <h1>Every Login<br><span>Matters.</span></h1>
+                    <p>
+                        Move closer to the computer and discover
+                        how secure authentication works.
+                    </p>
+                </div>
+            </section>
+
+            <section class="scene-section digital-section">
+                <div class="scene-content">
+                    <span class="eyebrow"><span class="scene-marker">03</span> DIGITAL SECURITY</span>
+                    <h1>Enter the<br><span>Digital World.</span></h1>
+                    <p>
+                        Password protection, encryption and
+                        multi-factor authentication.
+                    </p>
+                </div>
+            </section>
+
+            <section class="scene-section final-section">
+                <div class="scene-content">
+                    <span class="eyebrow"><span class="scene-marker">04</span> SECURITY SIMULATOR</span>
+                    <h1>Understand.<br><span>Defend. Protect.</span></h1>
+                    <p>
+                        Continue exploring the SECURECORE project
+                        and its authentication security concepts.
+                    </p>
+                    <a href="#account-management" class="launch-button">OPEN ACCOUNT MANAGEMENT <span aria-hidden="true">↓</span></a>
+                </div>
+            </section>
+        </main>
+
+        <div class="progress-track">
+            <div id="progress-bar"></div>
+        </div>
+
+        <section class="admin-account-management" id="account-management" aria-labelledby="account-management-title">
+            <div class="admin-account-inner">
+                <header class="admin-account-header">
+                    <div>
+                        <span class="admin-account-kicker">SECURECORE / PROTECTED ADMINISTRATION</span>
+                        <h2 id="account-management-title">Account Management</h2>
+                        <p>Review registered users and manage active account lockouts.</p>
+                    </div>
+                    <a class="admin-account-back" href="{{ url_for('main.admin_dashboard') }}">Open admin dashboard</a>
+                </header>
+
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                    {% if messages %}
+                        <div class="admin-account-flashes" role="status" aria-live="polite">
+                            {% for category, message in messages %}
+                                <p class="admin-account-flash-{{ category }}">{{ message }}</p>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                {% endwith %}
+
+                {% set account_counts = namespace(active=0) %}
+                {% for user in users %}
+                    {% if user.is_active and not user.is_locked %}
+                        {% set account_counts.active = account_counts.active + 1 %}
+                    {% endif %}
+                {% endfor %}
+
+                <section class="admin-account-metrics" aria-label="User account statistics">
+                    <article class="admin-account-metric">
+                        <span>Total registered users</span>
+                        <strong>{{ total_users }}</strong>
+                    </article>
+                    <article class="admin-account-metric">
+                        <span>Active users</span>
+                        <strong>{{ account_counts.active }}</strong>
+                    </article>
+                    <article class="admin-account-metric">
+                        <span>Locked users</span>
+                        <strong>{{ locked_users }}</strong>
+                    </article>
+                </section>
+
+                <section class="admin-account-panel" aria-labelledby="registered-users-title">
+                    <h3 id="registered-users-title">Registered users</h3>
+                    <div class="admin-account-table-wrap">
+                        <table class="admin-account-table">
+                            <thead>
+                                <tr>
+                                    <th scope="col">ID</th>
+                                    <th scope="col">Username</th>
+                                    <th scope="col">Email</th>
+                                    <th scope="col">Registration date</th>
+                                    <th scope="col">Failed attempts</th>
+                                    <th scope="col">Status</th>
+                                    <th scope="col">Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for user in users %}
+                                    <tr>
+                                        <td>{{ user.id }}</td>
+                                        <td>{{ user.username }}</td>
+                                        <td>{{ user.email }}</td>
+                                        <td>
+                                            {% if user.created_at %}
+                                                <time datetime="{{ user.created_at.isoformat() }}">{{ user.created_at.strftime('%d %b %Y') }}</time>
+                                            {% else %}
+                                                &mdash;
+                                            {% endif %}
+                                        </td>
+                                        <td>{{ user.failed_login_attempts }}</td>
+                                        <td>
+                                            {% if not user.is_active %}
+                                                <span class="admin-account-status admin-account-status-disabled">DISABLED</span>
+                                            {% elif user.is_locked %}
+                                                <span class="admin-account-status admin-account-status-locked">LOCKED</span>
+                                            {% else %}
+                                                <span class="admin-account-status admin-account-status-active">ACTIVE</span>
+                                            {% endif %}
+                                        </td>
+                                        <td>
+                                            {% if user.is_active and user.is_locked %}
+                                                <form method="post" action="{{ url_for('main.admin_unlock_user', user_id=user.id) }}" onsubmit="return confirm('Unlock this account?');">
+                                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                    <button class="admin-account-unlock" type="submit">Unlock</button>
+                                                </form>
+                                            {% else %}
+                                                &mdash;
+                                            {% endif %}
+                                        </td>
+                                    </tr>
+                                {% else %}
+                                    <tr>
+                                        <td class="admin-account-empty" colspan="7">No registered users found.</td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+            </div>
+        </section>
+
+        <script type="module" src="{{ url_for('static', filename='js/experience.js') }}"></script>
+    {% else %}
     <main class="terminal-shell">
         <a class="terminal-brand" href="{{ url_for('main.home') }}" aria-label="SECURECORE home">
             <span class="terminal-brand-mark" aria-hidden="true">S</span>
@@ -94,6 +549,7 @@
             <a href="{{ url_for('main.home') }}">Exit terminal</a>
         </footer>
     </main>
+    {% endif %}
     <script src="{{ url_for('static', filename='js/admin_terminal.js') }}" defer></script>
 </body>
 </html>

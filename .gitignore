@@ -10,3 +10,18 @@ instance/
 *.db
 *.sqlite
 *.sqlite3
+
+# Local private keys and credential bundles
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+
+# Local backup files - do not commit
+*.bak
+app/routes.py.backup
+
+# Excluded legacy email-verification migration artifact
+scripts/migrate_email_verification.sql

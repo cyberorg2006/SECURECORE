@@ -34,7 +34,8 @@ class User(UserMixin, db.Model):
     mfa_enabled = db.Column(
         db.Boolean, nullable=False, default=False, server_default=db.false()
     )
-    mfa_secret = db.Column(db.String(32), nullable=True)
+    mfa_secret = db.Column(db.String(255), nullable=True)
+    mfa_secret_fingerprint = db.Column(db.String(64), nullable=True)
     mfa_last_counter = db.Column(db.BigInteger, nullable=True)
     failed_login_attempts = db.Column(
         db.Integer, nullable=False, default=0, server_default="0"
@@ -42,7 +43,11 @@ class User(UserMixin, db.Model):
     locked_until = db.Column(db.DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
-        db.Index("uq_users_mfa_secret", "mfa_secret", unique=True),
+        db.Index(
+            "uq_users_mfa_secret_fingerprint",
+            "mfa_secret_fingerprint",
+            unique=True,
+        ),
     )
 
     login_attempts = db.relationship("LoginAttempt", back_populates="user")

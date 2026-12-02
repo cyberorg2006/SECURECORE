@@ -96,7 +96,7 @@ Explore the deployed application to experience its interface and functionality:
 | Programming Language | Python |
 | Backend Framework | Flask |
 | Frontend | HTML5, CSS3, JavaScript |
-| Database | SQLite |
+| Database | SQLite (development), PostgreSQL (production) |
 | Password Security | Argon2id |
 | Multi-Factor Authentication | PyOTP |
 | Rate Limiting | Flask-Limiter |
@@ -192,7 +192,15 @@ Create your local `.env` file from the example:
 Copy-Item .env.example .env
 ```
 
-Configure the required environment variables in `.env`, including a strong secret key.
+Configure the required environment variables in `.env`, including a strong secret key. Demo-admin provisioning is disabled by default. If enabled for local development, set an explicit password that meets the same strength policy as user registration.
+
+Every environment must set `MFA_ENCRYPTION_KEY` to a dedicated Fernet key before starting the app. Generate one with:
+
+```powershell
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Keep the key outside source control, do not reuse `SECRET_KEY` or database credentials, and retain it securely: existing encrypted MFA secrets cannot be decrypted without the same key.
 
 Never upload your actual `.env` file, passwords, secret keys, or Redis credentials to GitHub.
 
@@ -208,6 +216,17 @@ Open the application in your browser:
 http://127.0.0.1:5000
 ```
 
+### Existing MFA secrets
+
+Existing deployments may have plaintext TOTP secrets. Before running this version against that database, take a verified backup, test the migration against an isolated copy, and stop the application for the migration window. Set `MFA_ENCRYPTION_KEY` and the separate `MFA_MIGRATION_DATABASE_URL`, then run the migration script in dry-run mode first. Applying changes requires `--apply` and an explicit database-name confirmation; when the target matches the configured `DATABASE_URL`, an additional explicit override is required. The script encrypts secrets transactionally and preserves the existing accounts and MFA credentials. Do not run it against production until the backup and isolated rehearsal have been verified.
+
+```powershell
+python -m scripts.migrate_mfa_secrets
+python -m scripts.migrate_mfa_secrets --apply --confirm-database "<database-name>"
+```
+
+For an intentionally selected target that matches `DATABASE_URL`, add `--allow-configured-database` only after verifying the target and backup.
+
 ## 🧪 Testing
 
 SECURECORE includes automated authentication and security tests.
@@ -218,13 +237,22 @@ Run the test suite:
 python -m unittest discover -s tests -v
 ```
 
-**Latest recorded test result:**
+The default suite uses isolated SQLite databases. PostgreSQL authentication
+integration tests are opt-in and require a dedicated test database.
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Automated_Tests-28_Passed-success?style=for-the-badge&logo=checkmarx&logoColor=white" alt="28 tests passed">
-</p>
+Set `TEST_DATABASE_URL` in the process environment to a PostgreSQL test
+database, then run:
 
-All 28 tests passed in the latest recorded local test run.
+```powershell
+$env:TEST_DATABASE_URL = "postgresql+psycopg://<user>:<password>@<host>:5432/<test_database>"
+python -m unittest discover -s tests -p "test_postgresql_auth.py" -v
+```
+
+Never set `TEST_DATABASE_URL` to the production `DATABASE_URL`. The integration
+tests refuse a matching production database target, never fall back to
+`DATABASE_URL`, and create and remove a uniquely named test schema. The test
+database user must have permission to create and drop schemas. If
+`DATABASE_URL` is unset, the test database name must contain `test`.
 
 ## 🔒 Security Considerations
 

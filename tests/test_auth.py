@@ -5,19 +5,39 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 import pyotp
-from sqlalchemy import delete, inspect
+from cryptography import x509
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+from sqlalchemy import delete, inspect, select
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 from werkzeug.test import TestResponse
 
 os.environ.setdefault("SECRET_KEY", "test-only-secret")
+os.environ["MFA_ENCRYPTION_KEY"] = Fernet.generate_key().decode("ascii")
 
 from app import _ensure_demo_admin, create_app
-from app.extensions import db
+from app.extensions import db, limiter
+from app.routes import (
+    _date_bucket_key,
+    _day_bucket,
+    _epoch_bucket,
+    _hour_bucket,
+    _hour_bucket_key,
+)
+from app.mfa_crypto import (
+    decrypt_mfa_secret,
+    encrypt_mfa_secret,
+    fingerprint_mfa_secret,
+)
 from app.models import (
     LoginAttempt,
     SecurityEvent,
@@ -46,6 +66,7 @@ class AuthenticationTests(unittest.TestCase):
                 "RATELIMIT_STORAGE_URI": "memory://",
                 "SESSION_COOKIE_SECURE": False,
                 "BRUTE_FORCE_SIMULATOR_ENABLED": True,
+                "AUTO_CREATE_DB_SCHEMA": True,
                 "TESTING": True,
             }
         )
@@ -57,6 +78,59 @@ class AuthenticationTests(unittest.TestCase):
             db.drop_all()
             db.engine.dispose()
 
+    def production_database_url(
+        self,
+        sslmode: str | None = "verify-full",
+        sslrootcert: str | None = None,
+    ) -> str:
+        if not hasattr(self, "_test_ca_directory"):
+            self._test_ca_directory = tempfile.TemporaryDirectory()
+            self.addCleanup(self._test_ca_directory.cleanup)
+            self._test_ca_path = (
+                Path(self._test_ca_directory.name) / "test-ca.pem"
+            )
+            private_key = rsa.generate_private_key(
+                public_exponent=65537,
+                key_size=2048,
+            )
+            subject = x509.Name(
+                [x509.NameAttribute(NameOID.COMMON_NAME, "Local Test CA")]
+            )
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            certificate = (
+                x509.CertificateBuilder()
+                .subject_name(subject)
+                .issuer_name(subject)
+                .public_key(private_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - timedelta(minutes=1))
+                .not_valid_after(now + timedelta(days=1))
+                .add_extension(
+                    x509.BasicConstraints(ca=True, path_length=None),
+                    critical=True,
+                )
+                .sign(private_key, hashes.SHA256())
+            )
+            self._test_ca_path.write_bytes(
+                certificate.public_bytes(serialization.Encoding.PEM)
+            )
+
+        query = {}
+        if sslmode is not None:
+            query["sslmode"] = sslmode
+        if sslrootcert is None:
+            sslrootcert = str(self._test_ca_path)
+        if sslrootcert:
+            query["sslrootcert"] = sslrootcert
+
+        return URL.create(
+            "postgresql+psycopg",
+            username="test",
+            host="db.invalid",
+            database="securecore_test",
+            query=query,
+        ).render_as_string()
+
     def csrf_token(self, path: str) -> str:
         response = self.client.get(path)
         self.assertEqual(response.status_code, 200)
@@ -64,19 +138,24 @@ class AuthenticationTests(unittest.TestCase):
         self.assertIsNotNone(match)
         return match.group(1).decode()
 
-    def register(self) -> None:
+    def register(
+        self,
+        username: str = "testuser",
+        email: str = "test@example.com",
+    ) -> TestResponse:
         response = self.client.post(
             "/register",
             data={
                 "csrf_token": self.csrf_token("/register"),
-                "username": "testuser",
-                "email": "test@example.com",
+                "username": username,
+                "email": email,
                 "password": "Test-Secure-Password-123",
                 "password_confirmation": "Test-Secure-Password-123",
             },
         )
         self.assertEqual(response.status_code, 302)
         self.assertTrue(response.headers["Location"].endswith("/register"))
+        return response
 
     def sign_in(self, email: str = "test@example.com") -> TestResponse:
         return self.client.post(
@@ -96,12 +175,25 @@ class AuthenticationTests(unittest.TestCase):
         mfa_secret: str | None = None,
     ) -> int:
         with self.app.app_context():
+            stored_secret = None
+            fingerprint = None
+            if mfa_secret is not None:
+                encryption_key = self.app.config["MFA_ENCRYPTION_KEY"]
+                stored_secret = encrypt_mfa_secret(
+                    mfa_secret,
+                    encryption_key,
+                )
+                fingerprint = fingerprint_mfa_secret(
+                    mfa_secret,
+                    encryption_key,
+                )
             user = User(
                 username=username,
                 email=email,
                 is_admin=True,
                 mfa_enabled=mfa_secret is not None,
-                mfa_secret=mfa_secret,
+                mfa_secret=stored_secret,
+                mfa_secret_fingerprint=fingerprint,
             )
             user.set_password(password)
             db.session.add(user)
@@ -146,19 +238,15 @@ class AuthenticationTests(unittest.TestCase):
         self.assertIn(b"Create account", home.data)
         self.assertEqual(self.client.get("/experience").status_code, 200)
         self.assertEqual(self.client.post("/register", data={}).status_code, 400)
+        endpoints = {rule.endpoint for rule in self.app.url_map.iter_rules()}
+        self.assertNotIn("main.verify_email", endpoints)
+        self.assertNotIn("main.resend_registration_otp", endpoints)
 
-        response = self.client.post(
-            "/register",
-            data={
-                "csrf_token": self.csrf_token("/register"),
-                "username": "TestUser",
-                "email": "TEST@example.com",
-                "password": "Test-Secure-Password-123",
-                "password_confirmation": "Test-Secure-Password-123",
-            },
+        response = self.register(
+            username="TestUser",
+            email="TEST@example.com",
         )
         self.assertEqual(response.status_code, 302)
-        self.assertTrue(response.headers["Location"].endswith("/register"))
 
         with self.app.app_context():
             user = User.query.one()
@@ -167,6 +255,7 @@ class AuthenticationTests(unittest.TestCase):
             self.assertTrue(user.password_hash.startswith("$argon2id$"))
             self.assertTrue(user.check_password("Test-Secure-Password-123"))
             self.assertFalse(user.check_password("Incorrect-Password-123"))
+            self.assertTrue(user.is_active)
             password_hash = user.password_hash.encode()
 
         registration_page = self.client.get("/register")
@@ -179,13 +268,16 @@ class AuthenticationTests(unittest.TestCase):
         self.assertNotIn(password_hash, home.data)
         self.assertIn(b"Sign in", home.data)
         self.assertNotIn(b"Sign out", home.data)
+        login_response = self.sign_in()
+        self.assertEqual(login_response.status_code, 302)
+        self.assertTrue(login_response.headers["Location"].endswith("/dashboard"))
 
     def test_demo_admin_is_argon2_hashed_and_reused(self) -> None:
         self.app.config.update(
             DEMO_ADMIN_ENABLED=True,
             DEMO_ADMIN_USERNAME="admin",
             DEMO_ADMIN_EMAIL="admin@securecore.local",
-            DEMO_ADMIN_PASSWORD="admin",
+            DEMO_ADMIN_PASSWORD="Test-Demo-Admin-Password-123",
         )
         with self.app.app_context():
             _ensure_demo_admin(self.app)
@@ -194,13 +286,86 @@ class AuthenticationTests(unittest.TestCase):
             password_hash = admin.password_hash
             self.assertTrue(admin.is_admin)
             self.assertTrue(password_hash.startswith("$argon2id$"))
-            self.assertTrue(admin.check_password("admin"))
+            self.assertTrue(
+                admin.check_password("Test-Demo-Admin-Password-123")
+            )
 
             _ensure_demo_admin(self.app)
 
             self.assertEqual(User.query.filter_by(is_admin=True).count(), 1)
             self.assertEqual(User.query.one().id, admin_id)
             self.assertEqual(User.query.one().password_hash, password_hash)
+
+    def test_demo_admin_requires_an_explicit_strong_password(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "DEMO_ADMIN_PASSWORD"):
+            create_app(
+                {
+                    "SECRET_KEY": "test-only-secret",
+                    "MFA_ENCRYPTION_KEY": self.app.config[
+                        "MFA_ENCRYPTION_KEY"
+                    ],
+                    "SQLALCHEMY_DATABASE_URI": "sqlite://",
+                    "APP_ENV": "development",
+                    "DEMO_ADMIN_ENABLED": True,
+                    "DEMO_ADMIN_PASSWORD": "",
+                    "TESTING": True,
+                }
+            )
+
+    def test_startup_rejects_missing_or_invalid_mfa_key(
+        self,
+    ) -> None:
+        with self.assertRaisesRegex(RuntimeError, "valid Fernet key"):
+            create_app(
+                {
+                    "SECRET_KEY": "test-only-secret",
+                    "MFA_ENCRYPTION_KEY": "invalid",
+                    "SQLALCHEMY_DATABASE_URI": "sqlite://",
+                    "APP_ENV": "development",
+                    "TESTING": True,
+                }
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "MFA_ENCRYPTION_KEY"):
+            create_app(
+                {
+                    "SECRET_KEY": "test-only-secret",
+                    "MFA_ENCRYPTION_KEY": "",
+                    "SQLALCHEMY_DATABASE_URI": "sqlite://",
+                    "APP_ENV": "development",
+                    "TESTING": True,
+                }
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "MFA_ENCRYPTION_KEY"):
+            create_app(
+                {
+                    "SECRET_KEY": "test-only-secret",
+                    "MFA_ENCRYPTION_KEY": "",
+                    "SQLALCHEMY_DATABASE_URI": "sqlite://",
+                    "APP_ENV": "production",
+                    "DEMO_ADMIN_ENABLED": False,
+                    "SESSION_COOKIE_SECURE": True,
+                    "RATELIMIT_STORAGE_URI": "rediss://cache.example.invalid:6380/0",
+                    "TESTING": True,
+                }
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "DEMO_ADMIN_ENABLED"):
+            create_app(
+                {
+                    "SECRET_KEY": "test-only-secret",
+                    "MFA_ENCRYPTION_KEY": self.app.config[
+                        "MFA_ENCRYPTION_KEY"
+                    ],
+                    "SQLALCHEMY_DATABASE_URI": "sqlite://",
+                    "APP_ENV": "production",
+                    "DEMO_ADMIN_ENABLED": True,
+                    "SESSION_COOKIE_SECURE": True,
+                    "RATELIMIT_STORAGE_URI": "rediss://cache.example.invalid:6380/0",
+                    "TESTING": True,
+                }
+            )
 
     def test_admin_terminal_records_failed_credentials_without_claiming_breach(self) -> None:
         admin_id = self.create_admin()
@@ -264,23 +429,71 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(self.sign_in().status_code, 302)
         self.assertEqual(self.client.get("/dashboard").status_code, 200)
         self.assertEqual(self.client.get("/admin").status_code, 404)
+        self.assertEqual(self.client.get("/admin/terminal").status_code, 404)
         room = self.client.get("/experience")
         self.assertNotIn(b"Admin Control Panel", room.data)
 
+    def test_normal_user_cannot_unlock_locked_accounts(self) -> None:
+        self.register()
+        locked_user = User(
+            username="lockeduser",
+            email="locked@example.com",
+            failed_login_attempts=3,
+            locked_until=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        locked_user.set_password("Test-Locked-Account-Password-123")
+        with self.app.app_context():
+            db.session.add(locked_user)
+            db.session.commit()
+            locked_user_id = locked_user.id
+
+        self.assertEqual(self.sign_in().status_code, 302)
+        response = self.client.post(
+            f"/admin/users/{locked_user_id}/unlock",
+            data={"csrf_token": self.csrf_token("/dashboard")},
+        )
+        self.assertEqual(response.status_code, 404)
+
+        with self.app.app_context():
+            still_locked = db.session.get(User, locked_user_id)
+            self.assertEqual(still_locked.failed_login_attempts, 3)
+            self.assertIsNotNone(still_locked.locked_until)
+
     def test_admin_terminal_success_uses_protected_session_and_logout(self) -> None:
+        self.assertEqual(self.client.get("/admin/terminal").status_code, 302)
         admin_id = self.create_admin()
+        locked_user = User(
+            username="lockeduser",
+            email="locked@example.com",
+            failed_login_attempts=3,
+            locked_until=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        locked_user.set_password("Test-Locked-Account-Password-123")
+        with self.app.app_context():
+            db.session.add(locked_user)
+            db.session.commit()
+            locked_user_id = locked_user.id
 
         response = self.sign_in_to_admin_terminal()
-        self.assertEqual(response.status_code, 200)
-        self.assertIn(b"AUTHENTICATION SUCCESSFUL", response.data)
-        self.assertIn(b"ADMIN ACCESS GRANTED", response.data)
-        self.assertIn(b"SECURECORE SYSTEM ONLINE", response.data)
-        self.assertIn(b'data-success-url="/experience"', response.data)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith("/admin/terminal"))
+        terminal = self.client.get("/admin/terminal")
+        self.assertEqual(terminal.status_code, 200)
+        self.assertIn(b"data-terminal-state=\"management\"", terminal.data)
+        self.assertIn(b"Account Management", terminal.data)
+        self.assertIn(b"admin@example.com", terminal.data)
+        self.assertIn(b"locked@example.com", terminal.data)
+        self.assertIn(b"LOCKED", terminal.data)
+        self.assertIn(
+            f'action="/admin/users/{locked_user_id}/unlock"'.encode(),
+            terminal.data,
+        )
+        self.assertIn(b'name="csrf_token"', terminal.data)
         self.assertEqual(self.client.get("/admin").status_code, 200)
         self.assertTrue(
             self.client.get("/admin/login")
             .headers["Location"]
-            .endswith("/experience")
+            .endswith("/admin/terminal")
         )
 
         room = self.client.get("/experience")
@@ -295,8 +508,61 @@ class AuthenticationTests(unittest.TestCase):
                 UserLoginSession.query.filter_by(user_id=admin_id).count(), 1
             )
 
+        unlock_token = self.csrf_token("/admin/terminal")
+        unlock_response = self.client.post(
+            f"/admin/users/{locked_user_id}/unlock",
+            data={"csrf_token": unlock_token},
+        )
+        self.assertEqual(unlock_response.status_code, 302)
+        self.assertEqual(self.client.get("/admin/terminal").status_code, 200)
+        with self.app.app_context():
+            unlocked_user = db.session.get(User, locked_user_id)
+            self.assertEqual(unlocked_user.failed_login_attempts, 0)
+            self.assertIsNone(unlocked_user.locked_until)
+
         self.logout()
         self.assertEqual(self.client.get("/admin").status_code, 302)
+        self.assertEqual(self.client.get("/admin/terminal").status_code, 302)
+
+    def test_static_assets_do_not_validate_admin_session(self) -> None:
+        admin_id = self.create_admin()
+        login = self.sign_in_to_admin_terminal()
+        self.assertEqual(login.status_code, 302)
+        self.assertEqual(self.client.get("/admin/terminal").status_code, 200)
+
+        stale_at = datetime.now(timezone.utc) - timedelta(minutes=16)
+        with self.app.app_context():
+            admin_session = UserLoginSession.query.filter_by(
+                user_id=admin_id
+            ).one()
+            admin_session.last_activity_at = stale_at
+            db.session.commit()
+
+        asset = self.client.get("/static/css/style.css")
+        self.assertEqual(asset.status_code, 200)
+        asset.close()
+
+        with self.app.app_context():
+            admin_session = UserLoginSession.query.filter_by(
+                user_id=admin_id
+            ).one()
+            last_activity = admin_session.last_activity_at
+            if last_activity.tzinfo is None:
+                last_activity = last_activity.replace(tzinfo=timezone.utc)
+            self.assertEqual(last_activity, stale_at)
+
+        with self.client.session_transaction() as browser_session:
+            self.assertEqual(browser_session.get("_user_id"), str(admin_id))
+            self.assertTrue(browser_session.get("auth_session_token"))
+
+        expired = self.client.get("/admin/terminal")
+        self.assertEqual(expired.status_code, 302)
+        self.assertTrue(expired.headers["Location"].endswith("/login"))
+        with self.app.app_context():
+            self.assertEqual(
+                UserLoginSession.query.filter_by(user_id=admin_id).count(),
+                0,
+            )
 
     def test_admin_terminal_preserves_mfa_before_admin_access(self) -> None:
         secret = pyotp.random_base32()
@@ -318,9 +584,11 @@ class AuthenticationTests(unittest.TestCase):
                 "otp": pyotp.TOTP(secret).now(),
             },
         )
-        self.assertEqual(otp_response.status_code, 200)
-        self.assertIn(b"AUTHENTICATION SUCCESSFUL", otp_response.data)
-        self.assertIn(b'data-success-url="/experience"', otp_response.data)
+        self.assertEqual(otp_response.status_code, 302)
+        self.assertTrue(
+            otp_response.headers["Location"].endswith("/admin/terminal")
+        )
+        self.assertEqual(self.client.get("/admin/terminal").status_code, 200)
         self.assertEqual(self.client.get("/admin").status_code, 200)
         self.assertIn(b"Admin Control Panel", self.client.get("/experience").data)
 
@@ -376,6 +644,39 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(invalid.status_code, 400)
         with self.app.app_context():
             self.assertEqual(User.query.count(), 1)
+
+    def test_registration_rejects_weak_password(self) -> None:
+        response = self.client.post(
+            "/register",
+            data={
+                "csrf_token": self.csrf_token("/register"),
+                "username": "testuser",
+                "email": "test@example.com",
+                "password": "abcdefghijkl",
+                "password_confirmation": "abcdefghijkl",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b"uppercase and lowercase letters", response.data)
+        with self.app.app_context():
+            self.assertEqual(User.query.count(), 0)
+
+    def test_disabled_account_stays_disabled_and_cannot_sign_in(self) -> None:
+        with self.app.app_context():
+            user = User(
+                username="disabled",
+                email="test@example.com",
+                is_active=False,
+            )
+            user.set_password("Test-Secure-Password-123")
+            db.session.add(user)
+            db.session.commit()
+
+        response = self.sign_in()
+        self.assertEqual(response.status_code, 401)
+        with self.app.app_context():
+            user = User.query.one()
+            self.assertFalse(user.is_active)
 
     def test_registration_database_error_is_generic_and_rolls_back(self) -> None:
         with self.app.app_context():
@@ -440,6 +741,7 @@ class AuthenticationTests(unittest.TestCase):
                         f"sqlite:///{database_path.as_posix()}"
                     ),
                     "RATELIMIT_STORAGE_URI": "memory://",
+                    "AUTO_CREATE_DB_SCHEMA": True,
                     "TESTING": True,
                 }
             )
@@ -453,6 +755,7 @@ class AuthenticationTests(unittest.TestCase):
                         "is_admin",
                         "mfa_enabled",
                         "mfa_secret",
+                        "mfa_secret_fingerprint",
                         "mfa_last_counter",
                         "failed_login_attempts",
                         "locked_until",
@@ -469,7 +772,10 @@ class AuthenticationTests(unittest.TestCase):
                 index_names = {
                     index["name"] for index in inspect(db.engine).get_indexes("users")
                 }
-                self.assertIn("uq_users_mfa_secret", index_names)
+                self.assertIn(
+                    "uq_users_mfa_secret_fingerprint",
+                    index_names,
+                )
                 db.session.remove()
                 db.drop_all()
                 db.engine.dispose()
@@ -481,6 +787,11 @@ class AuthenticationTests(unittest.TestCase):
         setup_page = self.client.get("/mfa/setup")
         self.assertEqual(setup_page.status_code, 200)
         self.assertNotIn(b"data:image/svg+xml;base64,", setup_page.data)
+        self.assertEqual(
+            setup_page.headers["Cache-Control"],
+            "no-store, private, max-age=0",
+        )
+        self.assertEqual(setup_page.headers["Pragma"], "no-cache")
         generated = self.client.post(
             "/mfa/setup",
             data={
@@ -492,18 +803,41 @@ class AuthenticationTests(unittest.TestCase):
         setup_page = self.client.get("/mfa/setup")
         self.assertEqual(setup_page.status_code, 200)
         self.assertIn(b"data:image/svg+xml;base64,", setup_page.data)
+        self.assertEqual(
+            setup_page.headers["Cache-Control"],
+            "no-store, private, max-age=0",
+        )
+        self.assertEqual(setup_page.headers["Pragma"], "no-cache")
         qr_match = re.search(
             rb'data:image/svg\+xml;base64,([^"]+)', setup_page.data
         )
         self.assertIsNotNone(qr_match)
         qr_svg = base64.b64decode(qr_match.group(1))
         self.assertIn(b"<svg", qr_svg)
-        self.assertIn("no-store", setup_page.headers["Cache-Control"])
 
         with self.app.app_context():
-            secret = User.query.one().mfa_secret
+            user = User.query.one()
+            stored_secret = user.mfa_secret
+            secret = (
+                None
+                if stored_secret is None
+                else decrypt_mfa_secret(
+                    stored_secret,
+                    self.app.config["MFA_ENCRYPTION_KEY"],
+                )
+            )
+            fingerprint = user.mfa_secret_fingerprint
+        self.assertIsNotNone(stored_secret)
         if not isinstance(secret, str):
             self.fail("MFA setup did not persist a TOTP secret.")
+        self.assertNotEqual(stored_secret, secret)
+        self.assertEqual(
+            fingerprint,
+            fingerprint_mfa_secret(
+                secret,
+                self.app.config["MFA_ENCRYPTION_KEY"],
+            ),
+        )
         self.assertNotIn(secret.encode(), setup_page.data)
         totp = pyotp.TOTP(secret)
 
@@ -542,27 +876,46 @@ class AuthenticationTests(unittest.TestCase):
             user = User.query.one()
             self.assertTrue(user.mfa_enabled)
             self.assertIsNotNone(user.mfa_last_counter)
-            self.assertEqual(user.mfa_secret, secret)
+            self.assertEqual(
+                decrypt_mfa_secret(
+                    user.mfa_secret,
+                    self.app.config["MFA_ENCRYPTION_KEY"],
+                ),
+                secret,
+            )
         dashboard = self.client.get("/dashboard")
         self.assertNotIn(secret.encode(), dashboard.data)
 
     def test_mfa_login_requires_a_fresh_code_and_rejects_replay(self) -> None:
         self.register()
+        secret = pyotp.random_base32()
         with self.app.app_context():
             user = User.query.one()
-            user.mfa_secret = pyotp.random_base32()
+            encryption_key = self.app.config["MFA_ENCRYPTION_KEY"]
+            user.mfa_secret = encrypt_mfa_secret(secret, encryption_key)
+            user.mfa_secret_fingerprint = fingerprint_mfa_secret(
+                secret,
+                encryption_key,
+            )
             user.mfa_enabled = True
             db.session.commit()
-            secret = user.mfa_secret
-        if not isinstance(secret, str):
-            self.fail("MFA secret was not configured for the test user.")
         totp = pyotp.TOTP(secret)
 
         challenge = self.sign_in()
         self.assertEqual(challenge.status_code, 302)
         self.assertTrue(challenge.headers["Location"].endswith("/mfa/verify"))
         self.assertEqual(self.client.get("/dashboard").status_code, 302)
-        self.assertEqual(self.client.get("/mfa/verify").status_code, 200)
+        verification_page = self.client.get("/mfa/verify")
+        self.assertEqual(verification_page.status_code, 200)
+        self.assertEqual(
+            verification_page.headers["Cache-Control"],
+            "no-store, private, max-age=0",
+        )
+        self.assertEqual(
+            verification_page.headers["Pragma"],
+            "no-cache",
+        )
+        self.assertNotIn(secret.encode(), verification_page.data)
         with self.app.app_context():
             self.assertEqual(UserLoginSession.query.count(), 0)
 
@@ -579,6 +932,11 @@ class AuthenticationTests(unittest.TestCase):
                 data={"otp": wrong_code},
             )
             self.assertEqual(missing_csrf.status_code, 400)
+            self.assertEqual(
+                missing_csrf.headers["Cache-Control"],
+                "no-store, private, max-age=0",
+            )
+            self.assertEqual(missing_csrf.headers["Pragma"], "no-cache")
 
             incorrect = self.client.post(
                 "/mfa/verify",
@@ -588,6 +946,11 @@ class AuthenticationTests(unittest.TestCase):
                 },
             )
             self.assertEqual(incorrect.status_code, 401)
+            self.assertEqual(
+                incorrect.headers["Cache-Control"],
+                "no-store, private, max-age=0",
+            )
+            self.assertEqual(incorrect.headers["Pragma"], "no-cache")
 
             expired = self.client.post(
                 "/mfa/verify",
@@ -766,10 +1129,12 @@ class AuthenticationTests(unittest.TestCase):
         self.assertIn("Expires=", cookie)
 
     def test_production_requires_secure_cookies_and_https(self) -> None:
+        database_url = self.production_database_url()
         production_config = {
             "SECRET_KEY": "test-only-secret",
-            "SQLALCHEMY_DATABASE_URI": "sqlite://",
-            "RATELIMIT_STORAGE_URI": "memory://",
+            "DATABASE_URL": database_url,
+            "SQLALCHEMY_DATABASE_URI": database_url,
+            "RATELIMIT_STORAGE_URI": "rediss://cache.example.invalid:6380/0",
             "APP_ENV": "production",
             "TESTING": True,
         }
@@ -783,20 +1148,21 @@ class AuthenticationTests(unittest.TestCase):
                 }
             )
 
-        direct_app = create_app(
-            {
-                **production_config,
-                "SESSION_COOKIE_SECURE": True,
-                "TRUSTED_PROXY_COUNT": 0,
-            }
-        )
-        proxy_app = create_app(
-            {
-                **production_config,
-                "SESSION_COOKIE_SECURE": True,
-                "TRUSTED_PROXY_COUNT": 1,
-            }
-        )
+        with patch.object(limiter, "init_app"):
+            direct_app = create_app(
+                {
+                    **production_config,
+                    "SESSION_COOKIE_SECURE": True,
+                    "TRUSTED_PROXY_COUNT": 0,
+                }
+            )
+            proxy_app = create_app(
+                {
+                    **production_config,
+                    "SESSION_COOKIE_SECURE": True,
+                    "TRUSTED_PROXY_COUNT": 1,
+                }
+            )
         try:
             self.assertTrue(direct_app.config["SESSION_COOKIE_SECURE"])
             direct_client = direct_app.test_client()
@@ -833,13 +1199,222 @@ class AuthenticationTests(unittest.TestCase):
             for test_app in (direct_app, proxy_app):
                 with test_app.app_context():
                     db.session.remove()
-                    db.drop_all()
                     db.engine.dispose()
+
+    def test_production_requires_valid_postgresql_database_url(self) -> None:
+        production_config = {
+            "SECRET_KEY": "test-only-secret",
+            "MFA_ENCRYPTION_KEY": self.app.config["MFA_ENCRYPTION_KEY"],
+            "APP_ENV": "production",
+            "DEMO_ADMIN_ENABLED": False,
+            "SESSION_COOKIE_SECURE": True,
+            "RATELIMIT_STORAGE_URI": "rediss://cache.example.invalid:6380/0",
+            "TESTING": True,
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "DATABASE_URL"):
+            create_app(
+                {
+                    **production_config,
+                    "DATABASE_URL": "",
+                    "SQLALCHEMY_DATABASE_URI": "sqlite://",
+                }
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "DATABASE_URL"):
+            create_app(
+                {
+                    **production_config,
+                    "DATABASE_URL": "not-a-valid-database-url",
+                    "SQLALCHEMY_DATABASE_URI": "not-a-valid-database-url",
+                }
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "DATABASE_URL"):
+            create_app(
+                {
+                    **production_config,
+                    "DATABASE_URL": "sqlite:///secure_login.db",
+                    "SQLALCHEMY_DATABASE_URI": "sqlite:///secure_login.db",
+                }
+            )
+
+        database_url = self.production_database_url()
+        with self.assertRaisesRegex(
+            RuntimeError, "SQLALCHEMY_DATABASE_URI"
+        ):
+            create_app(
+                {
+                    **production_config,
+                    "DATABASE_URL": database_url,
+                    "SQLALCHEMY_DATABASE_URI": "sqlite://",
+                }
+            )
+
+        with patch.object(limiter, "init_app"):
+            app = create_app(
+                {
+                    **production_config,
+                    "DATABASE_URL": database_url,
+                    "SQLALCHEMY_DATABASE_URI": database_url,
+                }
+            )
+        self.assertEqual(app.config["SQLALCHEMY_DATABASE_URI"], database_url)
+
+    def test_production_database_requires_strong_tls_and_ca_file(self) -> None:
+        from config import _validate_production_database_config
+
+        for sslmode in (None, "disable", "require", "verify-ca"):
+            with self.subTest(sslmode=sslmode):
+                database_url = self.production_database_url(sslmode=sslmode)
+                with self.assertRaisesRegex(
+                    RuntimeError, "sslmode=verify-full"
+                ):
+                    _validate_production_database_config(
+                        database_url,
+                        database_url,
+                    )
+
+        missing_ca_url = self.production_database_url(sslrootcert="")
+        with self.assertRaisesRegex(RuntimeError, "sslrootcert file"):
+            _validate_production_database_config(
+                missing_ca_url,
+                missing_ca_url,
+            )
+
+        invalid_ca_url = self.production_database_url(
+            sslrootcert=str(
+                Path(self._test_ca_directory.name) / "missing-ca.pem"
+            )
+        )
+        with self.assertRaisesRegex(RuntimeError, "sslrootcert file"):
+            _validate_production_database_config(
+                invalid_ca_url,
+                invalid_ca_url,
+            )
+
+        invalid_certificate_path = (
+            Path(self._test_ca_directory.name) / "invalid-ca.pem"
+        )
+        invalid_certificate_path.write_text(
+            "not a certificate",
+            encoding="ascii",
+        )
+        invalid_certificate_url = self.production_database_url(
+            sslrootcert=str(invalid_certificate_path)
+        )
+        with self.assertRaisesRegex(RuntimeError, "sslrootcert file"):
+            _validate_production_database_config(
+                invalid_certificate_url,
+                invalid_certificate_url,
+            )
+
+        valid_url = self.production_database_url()
+        self.assertEqual(
+            _validate_production_database_config(valid_url, valid_url),
+            valid_url,
+        )
+
+    def test_postgresql_modes_configure_psycopg_preparation(self) -> None:
+        self.production_database_url()
+        ca_path = str(self._test_ca_path)
+        connection_modes = (
+            ("direct", "db.test-project.supabase.co", 5432, False),
+            ("session pooler", "aws-0-test.pooler.supabase.com", 5432, False),
+            ("transaction pooler", "aws-0-test.pooler.supabase.com", 6543, True),
+            ("dedicated transaction pooler", "db.test-project.supabase.co", 6543, True),
+        )
+
+        with patch.object(limiter, "init_app"):
+            for mode, host, port, transaction_pooling in connection_modes:
+                with self.subTest(mode=mode):
+                    database_url = URL.create(
+                        "postgresql+psycopg",
+                        username="test",
+                        host=host,
+                        port=port,
+                        database="securecore_test",
+                        query={
+                            "sslmode": "verify-full",
+                            "sslrootcert": ca_path,
+                        },
+                    ).render_as_string()
+                    app = create_app(
+                        {
+                            "SECRET_KEY": "test-only-secret",
+                            "MFA_ENCRYPTION_KEY": self.app.config[
+                                "MFA_ENCRYPTION_KEY"
+                            ],
+                            "DATABASE_URL": database_url,
+                            "SQLALCHEMY_DATABASE_URI": database_url,
+                            "APP_ENV": "production",
+                            "DEMO_ADMIN_ENABLED": False,
+                            "SESSION_COOKIE_SECURE": True,
+                            "RATELIMIT_STORAGE_URI": (
+                                "rediss://cache.example.invalid:6380/0"
+                            ),
+                            "TESTING": True,
+                        }
+                    )
+
+                    connect_args = app.config[
+                        "SQLALCHEMY_ENGINE_OPTIONS"
+                    ].get("connect_args", {})
+                    if transaction_pooling:
+                        self.assertIsNone(
+                            connect_args.get("prepare_threshold")
+                        )
+                    else:
+                        self.assertNotIn("prepare_threshold", connect_args)
+
+                    with app.app_context():
+                        db.engine.dispose()
+
+    def test_production_requires_shared_redis_storage_url(self) -> None:
+        database_url = self.production_database_url()
+        production_config = {
+            "SECRET_KEY": "test-only-secret",
+            "MFA_ENCRYPTION_KEY": self.app.config["MFA_ENCRYPTION_KEY"],
+            "DATABASE_URL": database_url,
+            "SQLALCHEMY_DATABASE_URI": database_url,
+            "APP_ENV": "production",
+            "DEMO_ADMIN_ENABLED": False,
+            "SESSION_COOKIE_SECURE": True,
+            "TESTING": True,
+        }
+
+        invalid_storage_uris = (
+            "",
+            "redis://cache.example.invalid:6379/0",
+            "redis://localhost:6379/0",
+            "redis://cache.example.invalid:not-a-port/0",
+        )
+        for storage_uri in invalid_storage_uris:
+            with self.subTest(storage_uri=storage_uri):
+                with self.assertRaisesRegex(
+                    RuntimeError, "persistent RATELIMIT_STORAGE_URI"
+                ):
+                    create_app(
+                        {
+                            **production_config,
+                            "RATELIMIT_STORAGE_URI": storage_uri,
+                        }
+                    )
+
+        storage_uri = "rediss://cache.example.invalid:6380/0"
+        with patch.object(limiter, "init_app"):
+            app = create_app(
+                {
+                    **production_config,
+                    "RATELIMIT_STORAGE_URI": storage_uri,
+                }
+            )
+        self.assertEqual(app.config["RATELIMIT_STORAGE_URI"], storage_uri)
 
     def test_password_failures_lock_account_until_expiry(self) -> None:
         self.register()
 
-        for _ in range(5):
+        for _ in range(3):
             response = self.client.post(
                 "/login",
                 data={
@@ -852,7 +1427,7 @@ class AuthenticationTests(unittest.TestCase):
 
         with self.app.app_context():
             user = User.query.one()
-            self.assertEqual(user.failed_login_attempts, 5)
+            self.assertEqual(user.failed_login_attempts, 3)
             self.assertIsNotNone(user.locked_until)
             locked_until = user.locked_until
             if locked_until.tzinfo is None:
@@ -873,7 +1448,7 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(during_lockout.status_code, 401)
         self.assertIn(b"temporarily locked", during_lockout.data)
         with self.app.app_context():
-            self.assertEqual(User.query.one().failed_login_attempts, 5)
+            self.assertEqual(User.query.one().failed_login_attempts, 3)
 
         with self.app.app_context():
             user = User.query.one()
@@ -950,6 +1525,7 @@ class AuthenticationTests(unittest.TestCase):
                 "APP_ENV": "development",
                 "FLASK_DEBUG": False,
                 "DEMO_ADMIN_ENABLED": False,
+                "AUTO_CREATE_DB_SCHEMA": True,
                 "TESTING": False,
             }
         )
@@ -979,13 +1555,19 @@ class AuthenticationTests(unittest.TestCase):
 
     def test_otp_failures_are_rate_limited(self) -> None:
         self.register()
+        secret = pyotp.random_base32()
         with self.app.app_context():
             user = User.query.one()
-            user.mfa_secret = pyotp.random_base32()
+            encryption_key = self.app.config["MFA_ENCRYPTION_KEY"]
+            user.mfa_secret = encrypt_mfa_secret(secret, encryption_key)
+            user.mfa_secret_fingerprint = fingerprint_mfa_secret(
+                secret,
+                encryption_key,
+            )
             user.mfa_enabled = True
             db.session.commit()
             invalid_code = (
-                f"{(int(pyotp.TOTP(user.mfa_secret).now()) + 1) % 1_000_000:06d}"
+                f"{(int(pyotp.TOTP(secret).now()) + 1) % 1_000_000:06d}"
             )
 
         challenge = self.sign_in()
@@ -1081,6 +1663,72 @@ class AuthenticationTests(unittest.TestCase):
         self.assertIsNone(dashboard["stats"]["defence_success_percent"])
         self.assertEqual(len(dashboard["timeline"]), 24)
         self.assertTrue(all(hour["attempts"] == 0 for hour in dashboard["timeline"]))
+
+    def test_database_time_buckets_support_sqlite_and_postgresql(self) -> None:
+        sqlite_epoch_sql = str(
+            select(_epoch_bucket(LoginAttempt.attempted_at, 300, "sqlite"))
+            .compile(dialect=sqlite.dialect())
+        )
+        postgresql_epoch_sql = str(
+            select(
+                _epoch_bucket(
+                    LoginAttempt.attempted_at,
+                    300,
+                    "postgresql",
+                )
+            ).compile(dialect=postgresql.dialect())
+        )
+        self.assertIn("strftime", sqlite_epoch_sql)
+        self.assertIn("EXTRACT(epoch FROM", postgresql_epoch_sql)
+        self.assertNotIn("strftime", postgresql_epoch_sql)
+
+        sqlite_day_sql = str(
+            select(_day_bucket(LoginAttempt.attempted_at, "sqlite"))
+            .compile(dialect=sqlite.dialect())
+        )
+        postgresql_day_sql = str(
+            select(
+                _day_bucket(LoginAttempt.attempted_at, "postgresql")
+            ).compile(dialect=postgresql.dialect())
+        )
+        self.assertIn("date(", sqlite_day_sql)
+        self.assertIn("timezone(", postgresql_day_sql)
+
+        sqlite_hour_sql = str(
+            select(_hour_bucket(SimulationEvent.created_at, "sqlite"))
+            .compile(dialect=sqlite.dialect())
+        )
+        postgresql_hour_sql = str(
+            select(
+                _hour_bucket(
+                    SimulationEvent.created_at,
+                    "postgresql",
+                )
+            ).compile(dialect=postgresql.dialect())
+        )
+        self.assertIn("strftime", sqlite_hour_sql)
+        self.assertIn("date_trunc(", postgresql_hour_sql)
+        self.assertNotIn("strftime", postgresql_hour_sql)
+
+    def test_database_time_bucket_keys_normalize_driver_values(self) -> None:
+        day = date(2026, 11, 29)
+        self.assertEqual(_date_bucket_key(day), "2026-11-29")
+        self.assertEqual(_date_bucket_key("2026-11-29"), "2026-11-29")
+        self.assertEqual(
+            _date_bucket_key(
+                datetime(2026, 11, 30, 1, tzinfo=timezone.utc)
+            ),
+            "2026-11-30",
+        )
+
+        self.assertEqual(
+            _hour_bucket_key("2026-11-29 21"),
+            "2026-11-29 21",
+        )
+        self.assertEqual(
+            _hour_bucket_key(datetime(2026, 11, 29, 21)),
+            "2026-11-29 21",
+        )
 
     def test_attack_dashboard_aggregates_simulation_data_and_filters_scenarios(
         self,
