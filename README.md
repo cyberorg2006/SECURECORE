@@ -184,30 +184,28 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-### 6. Configure environment variables
+### 6. Configure local-only settings
 
-Create your local `.env` file from the example:
+Local development must use the dedicated `securecore_mfa_test` PostgreSQL
+database. Set `SECURECORE_LOCAL_DATABASE_URL` in the PowerShell process to its
+connection URL, using `127.0.0.1:5432` and that exact database name. The local
+launcher rejects other database targets and does not load database or Redis
+settings from `.env`.
+
+Set `SECURECORE_LOCAL_MFA_ENCRYPTION_KEY` to the existing Fernet key used for
+the local database's encrypted MFA secrets. Do not generate a replacement
+when encrypted secrets already exist; they cannot be decrypted without their
+original key. The local launcher creates a temporary development session key,
+disables debug and demo-admin provisioning, disables schema creation, and
+uses in-memory rate limiting.
+
+Never upload `.env` files, passwords, secret keys, MFA keys, or Redis
+credentials to GitHub.
+
+### 7. Run the local application
 
 ```powershell
-Copy-Item .env.example .env
-```
-
-Configure the required environment variables in `.env`, including a strong secret key. Demo-admin provisioning is disabled by default. If enabled for local development, set an explicit password that meets the same strength policy as user registration.
-
-Every environment must set `MFA_ENCRYPTION_KEY` to a dedicated Fernet key before starting the app. Generate one with:
-
-```powershell
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-```
-
-Keep the key outside source control, do not reuse `SECRET_KEY` or database credentials, and retain it securely: existing encrypted MFA secrets cannot be decrypted without the same key.
-
-Never upload your actual `.env` file, passwords, secret keys, or Redis credentials to GitHub.
-
-### 7. Run the application
-
-```bash
-python run.py
+.\venv\Scripts\python.exe run_local.py
 ```
 
 Open the application in your browser:

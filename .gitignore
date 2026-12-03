@@ -25,3 +25,5 @@ app/routes.py.backup
 
 # Excluded legacy email-verification migration artifact
 scripts/migrate_email_verification.sql
+
+private_backups/
